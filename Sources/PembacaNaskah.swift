@@ -489,8 +489,8 @@ class MainWindowController: NSWindowController, NSTableViewDataSource, NSTableVi
     // MARK: - Scene Extraction with Spatial Scene Number Detection
     private func extractScenes(from document: PDFDocument) -> [SceneItem] {
         var scenes: [SceneItem] = []
-        let headingPattern = #"^\s*(\d+[A-Za-z]?\s+)?(INT\.|EXT\.|INT\/EXT\.|INT\.\/EXT\.)"#
-        let leadingNumPattern = #"^\s*(\d+[A-Za-z]?)\b"#
+        let headingPattern = #"^\s*(?:(\d+(?:\s*\.?\s*[A-Za-z])?)\s*[.\-)\]]?\s*)?(INT\.?\s*[\/.]?\s*EXT\.?|EXT\.?\s*[\/.]?\s*INT\.?|I\s*\/\s*E\.?|INT\.?|EXT\.)(?:\s|$|[-–—:])"#
+        let leadingNumPattern = #"^\s*(\d+(?:\s*\.?\s*[A-Za-z])?)(?:\s*[.\-)\]]|\s+)"#
         let trailingNumPattern = #"\b(\d+[A-Za-z]?)\s*\*?\s*$"#
 
         guard let headingRegex = try? NSRegularExpression(pattern: headingPattern, options: [.caseInsensitive]),
@@ -514,11 +514,24 @@ class MainWindowController: NSWindowController, NSTableViewDataSource, NSTableVi
                 let nsLine = line as NSString
                 let lineRange = NSRange(location: 0, length: nsLine.length)
 
-                if !line.isEmpty, headingRegex.firstMatch(in: line, options: [], range: lineRange) != nil {
+                if !line.isEmpty, let headingMatch = headingRegex.firstMatch(in: line, options: [], range: lineRange) {
                     var targetPoint = NSPoint(x: 0, y: pageBounds.height)
                     var extractedNumber = ""
                     var cleanTitle = line
 
+                    // 1. Check inline scene number captured before INT./EXT.
+                    let numRange = headingMatch.range(at: 1)
+                    let slugRange = headingMatch.range(at: 2)
+                    if numRange.location != NSNotFound {
+                        extractedNumber = nsLine.substring(with: numRange)
+                            .replacingOccurrences(of: ".", with: "")
+                            .replacingOccurrences(of: " ", with: "")
+                        if slugRange.location != NSNotFound {
+                            cleanTitle = nsLine.substring(from: slugRange.location).trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    }
+
+                    // 2. Locate exact Y-position on page (and check margins if no inline number)
                     let fullNS = pageText as NSString
                     let foundRange = fullNS.range(of: line, options: [], range: NSRange(location: searchStartOffset, length: fullNS.length - searchStartOffset))
                     if foundRange.location != NSNotFound {
@@ -526,43 +539,33 @@ class MainWindowController: NSWindowController, NSTableViewDataSource, NSTableVi
                             let bounds = selection.bounds(for: page)
                             targetPoint = NSPoint(x: 0, y: bounds.maxY + 24)
 
-                            // Check full horizontal band at the same Y-level on the PDF page
-                            let rowRect = NSRect(x: 0, y: bounds.minY - 4, width: pageBounds.width, height: bounds.height + 8)
-                            if let rowText = page.selection(for: rowRect)?.string {
-                                let normalizedRow = rowText.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                                let nsRow = normalizedRow as NSString
-                                let rowRange = NSRange(location: 0, length: nsRow.length)
+                            if extractedNumber.isEmpty {
+                                // Check full horizontal band at the same Y-level (for margin scene numbers)
+                                let rowRect = NSRect(x: 0, y: bounds.minY - 4, width: pageBounds.width, height: bounds.height + 8)
+                                if let rowText = page.selection(for: rowRect)?.string {
+                                    let normalizedRow = rowText.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let nsRow = normalizedRow as NSString
+                                    let rowRange = NSRange(location: 0, length: nsRow.length)
 
-                                if let m = leadingNumRegex.firstMatch(in: normalizedRow, options: [], range: rowRange) {
-                                    extractedNumber = nsRow.substring(with: m.range(at: 1))
-                                } else if let m = trailingNumRegex.firstMatch(in: normalizedRow, options: [], range: rowRange) {
-                                    extractedNumber = nsRow.substring(with: m.range(at: 1))
+                                    if let m = leadingNumRegex.firstMatch(in: normalizedRow, options: [], range: rowRange) {
+                                        extractedNumber = nsRow.substring(with: m.range(at: 1))
+                                            .replacingOccurrences(of: ".", with: "")
+                                            .replacingOccurrences(of: " ", with: "")
+                                    } else if let m = trailingNumRegex.firstMatch(in: normalizedRow, options: [], range: rowRange) {
+                                        extractedNumber = nsRow.substring(with: m.range(at: 1))
+                                    }
                                 }
                             }
                         }
                         searchStartOffset = foundRange.location + foundRange.length
                     }
 
-                    // Fallback: check leading/trailing number inside the line itself
-                    if extractedNumber.isEmpty {
-                        if let m = leadingNumRegex.firstMatch(in: line, options: [], range: lineRange) {
-                            extractedNumber = nsLine.substring(with: m.range(at: 1))
-                            cleanTitle = nsLine.substring(from: m.range.upperBound).trimmingCharacters(in: .whitespacesAndNewlines)
-                        } else if let m = trailingNumRegex.firstMatch(in: line, options: [], range: lineRange) {
-                            extractedNumber = nsLine.substring(with: m.range(at: 1))
-                            cleanTitle = nsLine.substring(to: m.range.lowerBound).trimmingCharacters(in: .whitespacesAndNewlines)
-                        }
-                    } else {
-                        // Strip leading/trailing duplicate number from cleanTitle if present
+                    // 3. Strip trailing duplicate margin number from cleanTitle if present
+                    if !extractedNumber.isEmpty {
                         let cleanNS = cleanTitle as NSString
-                        if let m = leadingNumRegex.firstMatch(in: cleanTitle, options: [], range: NSRange(location: 0, length: cleanNS.length)),
+                        if let m = trailingNumRegex.firstMatch(in: cleanTitle, options: [], range: NSRange(location: 0, length: cleanNS.length)),
                            cleanNS.substring(with: m.range(at: 1)) == extractedNumber {
-                            cleanTitle = cleanNS.substring(from: m.range.upperBound).trimmingCharacters(in: .whitespacesAndNewlines)
-                        }
-                        let cleanNS2 = cleanTitle as NSString
-                        if let m = trailingNumRegex.firstMatch(in: cleanTitle, options: [], range: NSRange(location: 0, length: cleanNS2.length)),
-                           cleanNS2.substring(with: m.range(at: 1)) == extractedNumber {
-                            cleanTitle = cleanNS2.substring(to: m.range.lowerBound).trimmingCharacters(in: .whitespacesAndNewlines)
+                            cleanTitle = cleanNS.substring(to: m.range.lowerBound).trimmingCharacters(in: .whitespacesAndNewlines)
                         }
                     }
 
